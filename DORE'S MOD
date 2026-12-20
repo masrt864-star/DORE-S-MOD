@@ -1,0 +1,514 @@
+# DORE'S MOD 0.3 — self-contained Pygame prototype for Android / Pydroid 3
+# Install pygame first: pip install pygame
+import pygame, math, random, sys
+
+pygame.init()
+W, H = 270, 480
+screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+SW, SH = screen.get_size()
+canvas = pygame.Surface((W, H))
+clock = pygame.time.Clock()
+pygame.display.set_caption("DORE'S MOD 0.3")
+
+# ---------- helpers ----------
+def clamp(v, lo, hi): return max(lo, min(hi, v))
+def norm_angle(a): return (a + math.pi) % (2 * math.pi) - math.pi
+def dist(x1,y1,x2,y2): return math.hypot(x2-x1,y2-y1)
+FONT = pygame.font.Font(None, 18)
+BIG = pygame.font.Font(None, 34)
+SMALL = pygame.font.Font(None, 14)
+
+def label(s, x, y, color=(245,245,245), font=FONT, center=False):
+    im = font.render(str(s), True, color)
+    r = im.get_rect()
+    if center: r.center = (int(x),int(y))
+    else: r.topleft = (int(x),int(y))
+    canvas.blit(im,r)
+
+def button(rect, title, active=False):
+    x,y,w,h = rect
+    pygame.draw.rect(canvas,(24,31,43),(x,y,w,h),border_radius=7)
+    pygame.draw.rect(canvas,(78,164,210) if active else (80,102,124),(x,y,w,h),2,border_radius=7)
+    label(title,x+w/2,y+h/2,(255,255,255),FONT,True)
+
+# ---------- world ----------
+# 1 = solid wall, 0 = walkable street / room
+MAP = [
+"111111111111111111111111",
+"100000000000000000000001",
+"101111001111001111001101",
+"101001000001000001000101",
+"101001111101111101110101",
+"100001000001000001000001",
+"111101011101011101011101",
+"100001000001000001000001",
+"101111011111011111011101",
+"100000010000000000000001",
+"101110010111111011101101",
+"100010000100001000100001",
+"111010110100101110101101",
+"100000000000100000000001",
+"101111011110111101111101",
+"100001000000000001000001",
+"101101111011111101011101",
+"100000000010000000000001",
+"111111111111111111111111",
+]
+MW, MH = 24, 19
+# Expand rows to 24 columns safely
+WORLD = [row.ljust(MW,'1')[:MW] for row in MAP]
+
+def wall_at(x,y):
+    ix,iy=int(x),int(y)
+    if ix<0 or iy<0 or ix>=MW or iy>=MH: return True
+    return WORLD[iy][ix] == '1'
+
+def clear_at(x,y,r=0.18):
+    return not (wall_at(x-r,y-r) or wall_at(x+r,y-r) or wall_at(x-r,y+r) or wall_at(x+r,y+r))
+
+def line_clear(x1,y1,x2,y2):
+    steps=max(2,int(dist(x1,y1,x2,y2)*12))
+    for i in range(1,steps):
+        t=i/steps
+        if wall_at(x1+(x2-x1)*t,y1+(y2-y1)*t): return False
+    return True
+
+# ---------- procedural 2D character sprites ----------
+def make_person(kind=0, shirt=None):
+    shirt = shirt or [(54,135,190),(165,75,65),(70,150,90),(135,90,175)][kind%4]
+    s=pygame.Surface((42,66),pygame.SRCALPHA)
+    # legs and shoes
+    pygame.draw.line(s,(35,43,55),(16,45),(13,61),5)
+    pygame.draw.line(s,(35,43,55),(27,45),(30,61),5)
+    pygame.draw.ellipse(s,(20,22,28),(6,58,14,6))
+    pygame.draw.ellipse(s,(20,22,28),(24,58,14,6))
+    # arms, torso
+    pygame.draw.line(s,(205,158,119),(10,23),(5,42),5)
+    pygame.draw.line(s,(205,158,119),(32,23),(37,42),5)
+    pygame.draw.rect(s,shirt,(11,20,20,27),border_radius=5)
+    pygame.draw.rect(s,(shirt[0]//2,shirt[1]//2,shirt[2]//2),(11,40,20,5))
+    # neck + head
+    pygame.draw.rect(s,(190,143,106),(18,15,7,9))
+    pygame.draw.ellipse(s,(218,174,133),(10,0,23,23))
+    pygame.draw.arc(s,(65,40,28),(10,-3,23,19),math.pi,2*math.pi,4)
+    # face, eyes, brows, mouth
+    pygame.draw.line(s,(65,43,34),(14,8),(18,7),1)
+    pygame.draw.line(s,(65,43,34),(25,7),(29,8),1)
+    pygame.draw.circle(s,(35,35,35),(17,11),2)
+    pygame.draw.circle(s,(35,35,35),(27,11),2)
+    pygame.draw.line(s,(115,62,52),(19,18),(25,18),1)
+    return s
+
+PERSON_SPRITES=[make_person(i) for i in range(4)]
+ZOMBIE_SPRITE=make_person(1,(82,130,75))
+# zombie face tint/eyes
+pygame.draw.circle(ZOMBIE_SPRITE,(210,45,35),(17,11),2)
+pygame.draw.circle(ZOMBIE_SPRITE,(210,45,35),(27,11),2)
+
+# ---------- entities ----------
+player=[3.5,3.5]
+angle=0.0
+health=100
+ammo=12
+reserve=48
+reloading=False
+reload_timer=0
+weapon=0 # pistol, crowbar, physgun, gravgun
+weapons=["ПИСТОЛЕТ","МОНТИРОВКА","ФИЗГАН","ГРАВИПУШКА"]
+zombies=[]
+props=[]
+spawn_cool=0
+message=""
+message_timer=0
+held_prop=None
+quality=1 # 0 low, 1 medium, 2 high
+sensitivity=1.0
+game_state="menu" # menu/game/settings/paused/dead
+last_fire=0
+walk_phase=0
+footstep=0
+
+def free_spot():
+    for _ in range(200):
+        x=random.uniform(1.5,MW-1.5); y=random.uniform(1.5,MH-1.5)
+        if clear_at(x,y,.25) and dist(x,y,*player)>3:
+            return [x,y]
+    return [MW-2.5,MH-2.5]
+
+def add_zombie():
+    p=free_spot()
+    zombies.append({"x":p[0],"y":p[1],"hp":70,"speed":.55,"cool":0,"phase":random.random()*6.28})
+
+def add_prop():
+    # place a prop a short distance in front, but never inside a wall
+    for d in (1.2,1.7,2.2,2.7):
+        x=player[0]+math.cos(angle)*d; y=player[1]+math.sin(angle)*d
+        if clear_at(x,y,.22):
+            props.append({"x":x,"y":y,"vx":0.0,"vy":0.0,"held":False,"kind":random.randrange(3)})
+            return
+    set_message("НЕТ МЕСТА ДЛЯ ПРОПА")
+
+def set_message(t):
+    global message,message_timer
+    message=t; message_timer=1.8
+
+for _ in range(4): add_zombie()
+for _ in range(5): add_prop()
+
+# ---------- raycasting ----------
+FOV=math.pi/3
+DEPTH=16
+def cast_ray(a):
+    step=.035
+    d=0.0
+    while d<DEPTH:
+        d+=step
+        x=player[0]+math.cos(a)*d
+        y=player[1]+math.sin(a)*d
+        if wall_at(x,y):
+            # wall side shading
+            side=abs((x-round(x))-(y-round(y)))<.08
+            return d, x, y, side
+    return DEPTH,0,0,False
+
+def draw_world():
+    # sky and floor
+    canvas.fill((75,111,143))
+    pygame.draw.rect(canvas,(53,55,59),(0,H//2,W,H//2))
+    # distant horizon haze
+    pygame.draw.rect(canvas,(92,123,143),(0,H//2-5,W,10))
+    rays=100 if quality==0 else (150 if quality==1 else 210)
+    colw=W/rays
+    zbuf=[]
+    for i in range(rays):
+        ra=angle-FOV/2+(i/rays)*FOV
+        d,wx,wy,side=cast_ray(ra)
+        corrected=max(.05,d*math.cos(ra-angle))
+        zbuf.append(corrected)
+        wallh=min(H*1.5,int(H/(corrected*.85)))
+        top=int(H/2-wallh/2)
+        # wall types from map coordinate
+        shade=clamp(int(190/(1+corrected*.11)),35,190)
+        if side: shade=int(shade*.78)
+        pygame.draw.rect(canvas,(shade, int(shade*.91), int(shade*.78)),
+                         (int(i*colw),top,max(1,int(colw)+1),wallh))
+        # horizontal brick seams
+        if corrected<7 and i%3==0:
+            pygame.draw.line(canvas,(max(0,shade-22),max(0,int(shade*.91)-22),max(0,int(shade*.78)-22)),
+                             (int(i*colw),top+wallh//2),(int((i+1)*colw),top+wallh//2),1)
+    return zbuf
+
+def draw_billboards(zbuf):
+    items=[]
+    for z in zombies:
+        items.append((z["x"],z["y"],"z",z))
+    for p in props:
+        items.append((p["x"],p["y"],"p",p))
+    items.sort(key=lambda q:dist(player[0],player[1],q[0],q[1]),reverse=True)
+    for x,y,typ,obj in items:
+        dx=x-player[0]; dy=y-player[1]
+        d=math.hypot(dx,dy)
+        rel=norm_angle(math.atan2(dy,dx)-angle)
+        if abs(rel)>FOV*.62 or d<.2: continue
+        sx=W/2+(rel/(FOV/2))*(W/2)
+        col=int(clamp((sx/W)*len(zbuf),0,len(zbuf)-1))
+        if d>zbuf[col]+.1: continue
+        scale=clamp(75/d,5,95)
+        if typ=="z":
+            spr=ZOMBIE_SPRITE
+            bob=math.sin(obj["phase"])*2
+            img=pygame.transform.smoothscale(spr,(int(scale*.64),int(scale)))
+            canvas.blit(img,(int(sx-img.get_width()/2),int(H/2+scale*.25-img.get_height()+bob)))
+        else:
+            size=int(scale*.42)
+            colors=[(170,105,50),(80,125,170),(120,120,125)]
+            c=colors[obj["kind"]]
+            pygame.draw.rect(canvas,c,(int(sx-size/2),int(H/2+scale*.25-size),size,size),border_radius=3)
+            pygame.draw.rect(canvas,(25,25,30),(int(sx-size/2),int(H/2+scale*.25-size),size,size),1,border_radius=3)
+
+# ---------- gameplay ----------
+def move_player(dx,dy):
+    global walk_phase
+    # normalized diagonal motion
+    mag=math.hypot(dx,dy)
+    if mag>1: dx/=mag; dy/=mag
+    speed=2.15/30
+    nx=player[0]+dx*speed; ny=player[1]+dy*speed
+    if clear_at(nx,player[1],.20): player[0]=nx
+    if clear_at(player[0],ny,.20): player[1]=ny
+    if mag>.1: walk_phase+=.22
+
+def shoot():
+    global ammo,last_fire
+    now=pygame.time.get_ticks()
+    if weapon==0:
+        if now-last_fire<250 or reloading: return
+        if ammo<=0: set_message("НЕТ ПАТРОНОВ — НАЖМИ R"); return
+        ammo-=1; last_fire=now
+        hit=None; best=999
+        for z in zombies:
+            d=dist(*player,z["x"],z["y"])
+            a=abs(norm_angle(math.atan2(z["y"]-player[1],z["x"]-player[0])-angle))
+            if a<.12 and d<9 and d<best and line_clear(*player,z["x"],z["y"]):
+                hit=z; best=d
+        if hit:
+            hit["hp"]-=35
+            set_message("ПОПАДАНИЕ!")
+            if hit["hp"]<=0: zombies.remove(hit)
+        else: set_message("ВЫСТРЕЛ")
+    elif weapon==1:
+        hit=None
+        for z in zombies:
+            d=dist(*player,z["x"],z["y"])
+            a=abs(norm_angle(math.atan2(z["y"]-player[1],z["x"]-player[0])-angle))
+            if d<1.65 and a<.8: hit=z; break
+        if hit:
+            hit["hp"]-=45
+            if hit["hp"]<=0: zombies.remove(hit)
+            set_message("УДАР МОНТИРОВКОЙ")
+        else: set_message("ВЗМАХ")
+    elif weapon==2:
+        if held_prop is not None:
+            held_prop["held"]=False
+            held_prop["vx"]=math.cos(angle)*3.2
+            held_prop["vy"]=math.sin(angle)*3.2
+            set_message("ПРОП ОТПУЩЕН")
+            globals()["held_prop"]=None
+        else:
+            nearest=None; bd=4
+            for p in props:
+                d=dist(*player,p["x"],p["y"])
+                a=abs(norm_angle(math.atan2(p["y"]-player[1],p["x"]-player[0])-angle))
+                if d<bd and a<.23 and line_clear(*player,p["x"],p["y"]):
+                    nearest=p; bd=d
+            if nearest:
+                globals()["held_prop"]=nearest; nearest["held"]=True; set_message("ФИЗГАН: ЗАХВАЧЕНО")
+            else: set_message("ФИЗГАН: НЕТ ЦЕЛИ")
+    else:
+        if held_prop:
+            held_prop["held"]=False; globals()["held_prop"]=None
+            set_message("ГРАВИПУШКА: ОТПУЩЕНО")
+        else:
+            add_prop(); set_message("ГРАВИПУШКА: СОЗДАН ПРОП")
+
+def reload_weapon():
+    global reloading,reload_timer
+    if weapon==0 and not reloading and ammo<12 and reserve>0:
+        reloading=True; reload_timer=1.15; set_message("ПЕРЕЗАРЯДКА...")
+
+def update_game(dt):
+    global health,reloading,reload_timer,ammo,reserve,spawn_cool,game_state,message_timer,held_prop
+    if reloading:
+        reload_timer-=dt
+        if reload_timer<=0:
+            take=min(12-ammo,reserve); ammo+=take; reserve-=take; reloading=False
+            set_message("ГОТОВО")
+    spawn_cool-=dt
+    if spawn_cool<=0 and len(zombies)<8:
+        add_zombie(); spawn_cool=8.0
+    for z in zombies[:]:
+        z["phase"]+=dt*5
+        d=dist(z["x"],z["y"],*player)
+        if d>0.65:
+            vx=(player[0]-z["x"])/max(d,.01)*z["speed"]*dt
+            vy=(player[1]-z["y"])/max(d,.01)*z["speed"]*dt
+            if clear_at(z["x"]+vx,z["y"],.22): z["x"]+=vx
+            if clear_at(z["x"],z["y"]+vy,.22): z["y"]+=vy
+        else:
+            z["cool"]-=dt
+            if z["cool"]<=0:
+                health=max(0,health-8); z["cool"]=1.1
+                set_message("ЗОМБИ АТАКУЕТ!")
+    for p in props:
+        if p["held"]:
+            tx=player[0]+math.cos(angle)*1.35
+            ty=player[1]+math.sin(angle)*1.35
+            if clear_at(tx,ty,.20): p["x"]=tx; p["y"]=ty
+            p["vx"]=p["vy"]=0
+        else:
+            p["x"]+=p["vx"]*dt; p["y"]+=p["vy"]*dt
+            if not clear_at(p["x"],p["y"],.20):
+                p["x"]-=p["vx"]*dt; p["y"]-=p["vy"]*dt
+                p["vx"]*=-.25; p["vy"]*=-.25
+            p["vx"]*=.92; p["vy"]*=.92
+    if message_timer>0: message_timer-=dt
+    if health<=0: game_state="dead"
+
+# ---------- UI ----------
+joystick_center=(48,414)
+joy_touch=None
+look_touch=None
+touch_start=None
+button_rects={
+ "fire":(215,385,48,48),"reload":(213,440,48,30),
+ "weapon":(151,440,55,30),"spawn":(8,365,58,30),
+ "pause":(231,8,31,25)
+}
+def draw_hud():
+    pygame.draw.rect(canvas,(12,16,22),(0,0,W,35))
+    label("DORE'S MOD 0.3",7,6,(100,210,255),FONT)
+    label("HP "+str(health),7,21,(120,240,140),SMALL)
+    label("ПАТРОНЫ "+str(ammo)+"/"+str(reserve),95,21,(240,220,120),SMALL)
+    button(button_rects["pause"],"Ⅱ")
+    # crosshair
+    pygame.draw.line(canvas,(240,240,240),(132,232),(138,232),1)
+    pygame.draw.line(canvas,(240,240,240),(135,229),(135,235),1)
+    # joystick
+    pygame.draw.circle(canvas,(35,43,55),(48,414),30)
+    pygame.draw.circle(canvas,(110,135,155),(48,414),30,2)
+    pygame.draw.circle(canvas,(110,170,195),(48,414),12)
+    button(button_rects["fire"],"ОГОНЬ")
+    button(button_rects["reload"],"R")
+    button(button_rects["weapon"],"ОРУЖИЕ")
+    button(button_rects["spawn"],"СПАВН")
+    label(weapons[weapon],135,365,(255,220,120),SMALL,True)
+    if message_timer>0:
+        pygame.draw.rect(canvas,(10,15,22),(35,52,200,25),border_radius=5)
+        label(message,135,64,(255,235,160),SMALL,True)
+
+def draw_menu():
+    # animated pseudo-3D backdrop
+    global angle
+    old=angle
+    angle=math.sin(pygame.time.get_ticks()/2200)*.32
+    draw_world()
+    angle=old
+    # dark overlay and title plate
+    overlay=pygame.Surface((W,H),pygame.SRCALPHA); overlay.fill((0,0,0,95)); canvas.blit(overlay,(0,0))
+    pygame.draw.rect(canvas,(10,18,29),(14,52,242,100),border_radius=12)
+    pygame.draw.rect(canvas,(68,157,207),(14,52,242,100),2,border_radius=12)
+    label("DORE'S",135,83,(245,250,255),BIG,True)
+    label("MOD",135,112,(95,205,255),BIG,True)
+    label("SANDBOX • BUILD • SURVIVE",135,139,(190,210,225),SMALL,True)
+    button((48,190,174,42),"ИГРАТЬ",True)
+    button((48,244,174,38),"НАСТРОЙКИ")
+    button((48,294,174,38),"ВЫХОД")
+    label("v0.3 ANDROID",135,355,(180,190,200),SMALL,True)
+    label("Псевдо-3D мир • 2D персонажи",135,375,(180,190,200),SMALL,True)
+
+def draw_settings():
+    draw_world()
+    overlay=pygame.Surface((W,H),pygame.SRCALPHA); overlay.fill((0,0,0,175)); canvas.blit(overlay,(0,0))
+    pygame.draw.rect(canvas,(17,25,37),(18,70,234,330),border_radius=10)
+    label("НАСТРОЙКИ",135,95,(110,210,255),BIG,True)
+    label("Графика: "+["НИЗКАЯ","СРЕДНЯЯ","ВЫСОКАЯ"][quality],135,155,(255,255,255),FONT,True)
+    button((40,177,55,32),"-")
+    button((175,177,55,32),"+")
+    label("Чувствительность: "+str(round(sensitivity,1)),135,240,(255,255,255),FONT,True)
+    button((40,262,55,32),"-")
+    button((175,262,55,32),"+")
+    button((55,330,160,38),"НАЗАД",True)
+
+def draw_pause():
+    overlay=pygame.Surface((W,H),pygame.SRCALPHA); overlay.fill((0,0,0,170)); canvas.blit(overlay,(0,0))
+    pygame.draw.rect(canvas,(17,25,37),(28,125,214,230),border_radius=10)
+    label("ПАУЗА",135,155,(100,210,255),BIG,True)
+    button((55,195,160,38),"ПРОДОЛЖИТЬ",True)
+    button((55,245,160,38),"НАСТРОЙКИ")
+    button((55,295,160,38),"В МЕНЮ")
+
+def draw_dead():
+    overlay=pygame.Surface((W,H),pygame.SRCALPHA); overlay.fill((0,0,0,190)); canvas.blit(overlay,(0,0))
+    label("ТЫ ПРОИГРАЛ",135,185,(255,90,80),BIG,True)
+    button((55,245,160,40),"ЗАНОВО",True)
+    button((55,300,160,38),"В МЕНЮ")
+
+def reset_game():
+    global player,angle,health,ammo,reserve,zombies,props,held_prop,game_state
+    player=[3.5,3.5]; angle=0; health=100; ammo=12; reserve=48
+    zombies=[]; props=[]; held_prop=None
+    for _ in range(4): add_zombie()
+    for _ in range(5): add_prop()
+    game_state="game"
+
+def handle_click(pos):
+    global game_state,quality,sensitivity,weapon
+    x,y=pos
+    if game_state=="menu":
+        if 48<=x<=222 and 190<=y<=232: reset_game()
+        elif 48<=x<=222 and 244<=y<=282: game_state="settings"
+        elif 48<=x<=222 and 294<=y<=332: pygame.quit(); sys.exit()
+    elif game_state=="settings":
+        if 40<=x<=95 and 177<=y<=209: quality=max(0,quality-1)
+        elif 175<=x<=230 and 177<=y<=209: quality=min(2,quality+1)
+        elif 40<=x<=95 and 262<=y<=294: sensitivity=max(.4,round(sensitivity-.1,1))
+        elif 175<=x<=230 and 262<=y<=294: sensitivity=min(2.0,round(sensitivity+.1,1))
+        elif 55<=x<=215 and 330<=y<=368: game_state="menu"
+    elif game_state=="paused":
+        if 55<=x<=215 and 195<=y<=233: game_state="game"
+        elif 55<=x<=215 and 245<=y<=283: game_state="settings"
+        elif 55<=x<=215 and 295<=y<=333: game_state="menu"
+    elif game_state=="dead":
+        if 55<=x<=215 and 245<=y<=285: reset_game()
+        elif 55<=x<=215 and 300<=y<=338: game_state="menu"
+    elif game_state=="game":
+        if 231<=x<=270 and y<=38: game_state="paused"
+        elif 215<=x<=270 and 385<=y<=435: shoot()
+        elif 213<=x<=270 and 440<=y<=480: reload_weapon()
+        elif 151<=x<=206 and 440<=y<=480: weapon=(weapon+1)%4
+        elif 8<=x<=66 and 365<=y<=395: add_prop()
+
+# ---------- main loop ----------
+running=True
+while running:
+    dt=min(clock.tick(30)/1000,0.05)
+    for event in pygame.event.get():
+        if event.type==pygame.QUIT: running=False
+        elif event.type==pygame.KEYDOWN:
+            if event.key==pygame.K_ESCAPE:
+                if game_state=="game": game_state="paused"
+                elif game_state in ("settings","paused"): game_state="menu"
+            elif game_state=="game":
+                if event.key==pygame.K_r: reload_weapon()
+                elif event.key==pygame.K_1: weapon=0
+                elif event.key==pygame.K_2: weapon=1
+                elif event.key==pygame.K_3: weapon=2
+                elif event.key==pygame.K_4: weapon=3
+                elif event.key==pygame.K_SPACE: shoot()
+        elif event.type==pygame.MOUSEBUTTONDOWN:
+            pos=(int(event.pos[0]*W/SW),int(event.pos[1]*H/SH))
+            if game_state!="game": handle_click(pos)
+            else:
+                if button_rects["pause"][0]<=pos[0] and pos[1]<38: handle_click(pos)
+                elif 215<=pos[0]<=270 and 385<=pos[1]<=435: shoot()
+                elif 213<=pos[0]<=270 and pos[1]>=440: reload_weapon()
+                elif 151<=pos[0]<=206 and pos[1]>=440: weapon=(weapon+1)%4
+                elif 8<=pos[0]<=66 and 365<=pos[1]<=395: add_prop()
+                else: look_touch=event.pos
+        elif event.type==pygame.MOUSEBUTTONUP:
+            look_touch=None
+        elif event.type==pygame.MOUSEMOTION and game_state=="game" and look_touch is not None:
+            angle+=event.rel[0]*W/SW*.008*sensitivity
+    # keyboard movement
+    if game_state=="game":
+        keys=pygame.key.get_pressed()
+        forward=(1 if keys[pygame.K_w] or keys[pygame.K_UP] else 0)-(1 if keys[pygame.K_s] or keys[pygame.K_DOWN] else 0)
+        side=(1 if keys[pygame.K_d] else 0)-(1 if keys[pygame.K_a] else 0)
+        move_player(math.cos(angle)*forward-math.sin(angle)*side,
+                    math.sin(angle)*forward+math.cos(angle)*side)
+        # Android touch joystick: left lower area, drag vector; right half turns
+        if pygame.mouse.get_pressed()[0]:
+            mx,my=pygame.mouse.get_pos(); mx=int(mx*W/SW); my=int(my*H/SH)
+            if mx<100 and my>350:
+                dx=(mx-48)/30; dy=(my-414)/30
+                move_player(math.cos(angle)*(-dy)-math.sin(angle)*dx,
+                            math.sin(angle)*(-dy)+math.cos(angle)*dx)
+        update_game(dt)
+        zbuf=draw_world()
+        draw_billboards(zbuf)
+        draw_hud()
+    elif game_state=="menu":
+        draw_menu()
+    elif game_state=="settings":
+        draw_settings()
+    elif game_state=="paused":
+        zbuf=draw_world(); draw_billboards(zbuf); draw_hud(); draw_pause()
+    elif game_state=="dead":
+        zbuf=draw_world(); draw_billboards(zbuf); draw_hud(); draw_dead()
+
+    # scale to device resolution
+    scaled=pygame.transform.scale(canvas,(SW,SH))
+    screen.blit(scaled,(0,0))
+    pygame.display.flip()
+
+pygame.quit()
